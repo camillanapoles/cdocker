@@ -69,10 +69,11 @@ FALLBACK_OUT=$(cdocker exec live-web bash -c 'echo BASH_FALLBACK_OK' | tr -d '\r
 echo "FALLBACK_OUT=$FALLBACK_OUT"
 test "$FALLBACK_OUT" = "BASH_FALLBACK_OK"
 
-echo "=== 4. PS / LOGS / INSPECT / STATS / PORT / STOP / START / RESTART / RM ==="
+echo "=== 4. PS / LOGS (-f) / INSPECT / STATS / PORT / STOP / START / RESTART / RM ==="
 cdocker ps
 cdocker ps -a
 cdocker logs -n 5 live-web
+timeout 2 cdocker logs -f live-web || true
 cdocker inspect live-web | head -n 15
 cdocker stats --no-stream live-web
 cdocker port live-web "${CONT_PORT}/tcp"
@@ -83,20 +84,21 @@ cdocker restart live-web
 sleep 1
 cdocker rm -f live-web
 
-echo "=== 5. BUILD / PULL / IMAGES / RMI / SYSTEM PRUNE ==="
+echo "=== 5. BUILD / PULL / IMAGES / RMI / SYSTEM PRUNE -a ==="
 cdocker build -t cdocker-live-img:1.0 ./examples/hello
 cdocker pull alpine:latest
 cdocker images
 cdocker rmi cdocker-live-img:1.0
-cdocker system prune -f
+cdocker system prune -a -f
 
-echo "=== 6. CDOCKER-COMPOSE FULL CHEATSHEET ==="
+echo "=== 6. CDOCKER-COMPOSE FULL CHEATSHEET (up -d, --build, --force-recreate, logs -f, down -v) ==="
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp config --services
-cdocker-compose -f ./examples/compose-example.yaml -p live-cmp up -d
+cdocker-compose -f ./examples/compose-example.yaml -p live-cmp up -d --build
 sleep 1
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp ps
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp exec web sh -c 'ls -A /system && echo COMPOSE_EXEC_OK'
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp logs -n 5 web
+timeout 2 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp logs -f web || true
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp restart web
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp run --rm db echo ONE_OFF_OK
 cdocker-compose -f ./examples/compose-example.yaml -p live-cmp up -d --force-recreate

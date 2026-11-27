@@ -39,11 +39,7 @@ Run standard `docker`, `docker buildx`, and `docker-compose` / `docker compose` 
 ```bash
 git clone https://github.com/camillanapoles/cdocker.git
 cd cdocker
-chmod +x bin/cdocker bin/cdocker-compose
-mkdir -p ~/.local/bin
-ln -sf "$PWD/bin/cdocker" ~/.local/bin/cdocker
-ln -sf "$PWD/bin/cdocker-compose" ~/.local/bin/cdocker-compose
-cdocker --version
+./install.sh --with-skill   # installs cdocker, cdocker-compose, and the agent skill
 ```
 
 *(Ensure `~/.local/bin` is in your `$PATH`.)*

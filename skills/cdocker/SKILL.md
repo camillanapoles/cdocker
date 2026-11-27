@@ -37,6 +37,10 @@ description: >-
 - **Blocked flags**: `--privileged` is refused by default on rooted Android (`CDOCKER_ALLOW_PRIVILEGED=1` only for explicit opt-in).
 - **Port forwarding**: When `HOST_PORT != CONTAINER_PORT`, `cdocker` checks host port availability and launches a detached TCP proxy cleaned up automatically on `stop`/`kill`/`rm`/`down`.
 
+## Reference
+
+- **[`references/command-parity.md`](references/command-parity.md)**: Complete 1-to-1 Docker, Buildx, and Compose command/flag parity matrix (`[NATIVE]`, `[EMULATED]`, `[HOST-SHARED]`).
+
 ## Verification Checklist
 
 - Confirm binary availability: `cdocker --version && cdocker-compose --help`

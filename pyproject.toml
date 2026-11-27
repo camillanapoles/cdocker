@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdocker"
+version = "0.1.0"
+description = "1-to-1 Docker, Buildx, and Compose CLI framework backed by chroot-distro 3.3.0"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cdocker = "cdocker.cli:main"
+cdocker-compose = "cdocker.cli:main_compose"

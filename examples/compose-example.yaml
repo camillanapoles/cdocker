@@ -1,0 +1,21 @@
+services:
+  web:
+    image: alpine:latest
+    ports:
+      - "8080:80"
+    volumes:
+      - webdata:/data
+    environment:
+      APP_ENV: production
+    depends_on:
+      - db
+    command: ["sh", "-c", "while true; do sleep 30; done"]
+
+  db:
+    image: alpine:latest
+    environment:
+      POSTGRES_USER: app
+    command: ["sh", "-c", "while true; do sleep 30; done"]
+
+volumes:
+  webdata:

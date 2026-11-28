@@ -224,7 +224,7 @@ def parse_yaml(text: str) -> Any:
                 val, idx = parse_block(idx, lines[idx][0])
                 mapping[key] = val
             else:
-                mapping[key] = {}
+                mapping[key] = None
         return mapping, idx
 
     result, _ = parse_block(0, lines[0][0])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import Sequence
 
@@ -72,10 +73,29 @@ def handle_build(args: Sequence[str], state: StateStore, backend: ChrootDistroBa
         cmd.append("-q")
     cmd.append(ns.context)
 
-    res = backend.run(cmd)
+    env_overrides: dict[str, str] = {}
+    if (
+        "CD_USE_ISOLATION" not in os.environ
+        and os.environ.get("CDOCKER_BUILD_UNISOLATED", "").lower() not in ("1", "true", "yes")
+    ):
+        env_overrides["CD_USE_ISOLATION"] = "1"
+    if "CD_DOWNLOAD_WORKERS" not in os.environ:
+        env_overrides["CD_DOWNLOAD_WORKERS"] = str(min(8, max(4, os.cpu_count() or 4)))
+
+    res = backend.run(cmd, env_overrides=env_overrides)
     if res.returncode == 0:
         for t in ns.tag or ["latest"]:
-            state.save_image_tag(t, {"Id": make_id(t)[:12], "SourceRef": t, "Created": now_iso()})
+            state.save_image_tag(
+                t,
+                {
+                    "Id": make_id(t)[:12],
+                    "SourceRef": t,
+                    "Created": now_iso(),
+                    "Platform": ns.platform[0] if ns.platform else "",
+                    "Target": ns.target or "",
+                    "Dockerfile": ns.file or "Dockerfile",
+                },
+            )
             if ns.push:
                 backend.run(["push", t])
     return res.returncode

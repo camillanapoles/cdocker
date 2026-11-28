@@ -56,6 +56,75 @@ def _topo_sort_services(services: dict[str, Any]) -> list[str]:
     return order
 
 
+def _env_to_dict(env_spec: Any) -> dict[str, str]:
+    if not env_spec:
+        return {}
+    if isinstance(env_spec, dict):
+        return {str(k): ("" if v is None else str(v)) for k, v in env_spec.items()}
+    out: dict[str, str] = {}
+    for item in env_spec:
+        s = str(item)
+        if "=" in s:
+            k, v = s.split("=", 1)
+            out[k] = v
+        else:
+            out[s] = ""
+    return out
+
+
+def _volume_target(vol: Any) -> str:
+    if isinstance(vol, dict):
+        return str(vol.get("target") or vol.get("dst") or "").rstrip("/") or "/"
+    parts = str(vol).split(":")
+    raw = parts[1] if len(parts) >= 2 else parts[0]
+    return raw.rstrip("/") or "/"
+
+
+def _merge_volumes(base_vols: list[Any], over_vols: list[Any]) -> list[Any]:
+    merged = list(base_vols)
+    index_by_target = {_volume_target(v): i for i, v in enumerate(merged)}
+    for v in over_vols:
+        tgt = _volume_target(v)
+        if tgt in index_by_target:
+            merged[index_by_target[tgt]] = v
+        else:
+            index_by_target[tgt] = len(merged)
+            merged.append(v)
+    return merged
+
+
+def _merge_build(base_build: Any, over_build: Any) -> dict[str, Any]:
+    b = {"context": base_build} if isinstance(base_build, str) else dict(base_build or {})
+    o = {"context": over_build} if isinstance(over_build, str) else dict(over_build or {})
+    out = dict(b)
+    for k, v in o.items():
+        if k == "args":
+            merged_args = _env_to_dict(out.get("args"))
+            merged_args.update(_env_to_dict(v))
+            out["args"] = merged_args
+        else:
+            out[k] = v
+    return out
+
+
+def _merge_service(base_svc: dict[str, Any], over_svc: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base_svc)
+    for k, v in over_svc.items():
+        if k == "environment":
+            merged_env = _env_to_dict(out.get("environment"))
+            merged_env.update(_env_to_dict(v))
+            out["environment"] = merged_env
+        elif k == "build":
+            out["build"] = _merge_build(out.get("build"), v)
+        elif k == "labels" and isinstance(out.get("labels"), dict) and isinstance(v, dict):
+            out["labels"] = {**out["labels"], **v}
+        elif k == "volumes" and isinstance(out.get("volumes"), list) and isinstance(v, list):
+            out["volumes"] = _merge_volumes(out["volumes"], v)
+        else:
+            out[k] = v
+    return out
+
+
 def _load_compose(ns: argparse.Namespace) -> tuple[str, Path, dict[str, Any]]:
     project_dir = Path(ns.project_directory).resolve() if ns.project_directory else Path.cwd()
     files = _find_compose_file(project_dir, ns.file)
@@ -68,7 +137,14 @@ def _load_compose(ns: argparse.Namespace) -> tuple[str, Path, dict[str, Any]]:
     for f in files:
         raw_text = interpolate_env(f.read_text(encoding="utf-8"), env)
         doc = parse_yaml(raw_text) or {}
-        for section in ("services", "volumes", "networks"):
+        if isinstance(doc.get("services"), dict):
+            for sname, sdef in doc["services"].items():
+                sdict = sdef if isinstance(sdef, dict) else {}
+                if sname in merged["services"] and isinstance(merged["services"][sname], dict):
+                    merged["services"][sname] = _merge_service(merged["services"][sname], sdict)
+                else:
+                    merged["services"][sname] = sdict
+        for section in ("volumes", "networks"):
             if isinstance(doc.get(section), dict):
                 merged[section].update(doc[section])
         if doc.get("name") and not ns.project_name:
@@ -76,6 +152,70 @@ def _load_compose(ns: argparse.Namespace) -> tuple[str, Path, dict[str, Any]]:
 
     project = ns.project_name or merged.get("name") or project_dir.name.lower().replace(" ", "-")
     return project, project_dir, merged
+
+
+def _build_args_from_service(
+    project_dir: Path,
+    svc: dict[str, Any],
+    tag: str,
+    *,
+    no_cache: bool = False,
+    extra_build_args: Sequence[str] = (),
+) -> list[str]:
+    b = svc.get("build")
+    ctx = b if isinstance(b, str) else b.get("context", ".")
+    ctx_path = str((project_dir / ctx).resolve())
+    b_args = ["-t", tag]
+    if isinstance(b, dict):
+        if b.get("dockerfile"):
+            b_args.extend(["-f", str((Path(ctx_path) / b["dockerfile"]).resolve())])
+        if b.get("target"):
+            b_args.extend(["--target", str(b["target"])])
+        platforms = b.get("platforms")
+        if isinstance(platforms, str):
+            platforms = [platforms]
+        for pl in platforms or []:
+            b_args.extend(["--platform", str(pl)])
+        for k, v in _env_to_dict(b.get("args")).items():
+            b_args.extend(["--build-arg", f"{k}={v}"])
+        cache_from = b.get("cache_from")
+        if isinstance(cache_from, str):
+            cache_from = [cache_from]
+        for cf in cache_from or []:
+            b_args.extend(["--cache-from", str(cf)])
+        cache_to = b.get("cache_to")
+        if isinstance(cache_to, str):
+            cache_to = [cache_to]
+        for ct in cache_to or []:
+            b_args.extend(["--cache-to", str(ct)])
+    if no_cache:
+        b_args.append("--no-cache")
+    for ba in extra_build_args:
+        b_args.extend(["--build-arg", ba])
+    b_args.append(ctx_path)
+    return b_args
+
+
+def _format_volume_flag(vol: Any, project: str, project_dir: Path, declared_volumes: dict[str, Any]) -> list[str]:
+    if isinstance(vol, dict):
+        mtype = str(vol.get("type") or "volume")
+        src = str(vol.get("source") or "")
+        dst = str(vol.get("target") or "")
+        ro = bool(vol.get("read_only"))
+        if mtype == "volume" and src in declared_volumes:
+            src = f"{project}_{src}"
+        elif mtype == "bind" and src and src.startswith("."):
+            src = str((project_dir / src).resolve())
+        spec = f"type={mtype},source={src},target={dst}" + (",readonly" if ro else "")
+        return ["--mount", spec]
+    v_str = str(vol)
+    src_v, sep, rest_v = v_str.partition(":")
+    if sep:
+        if src_v in declared_volumes:
+            v_str = f"{project}_{src_v}:{rest_v}"
+        elif src_v.startswith("."):
+            v_str = f"{(project_dir / src_v).resolve()}:{rest_v}"
+    return ["-v", v_str]
 
 
 def _service_container_name(project: str, svc_name: str, svc: dict[str, Any]) -> str:
@@ -110,6 +250,7 @@ def handle_compose(args: Sequence[str], state: StateStore, backend: ChrootDistro
     p_up = sub.add_parser("up")
     p_up.add_argument("-d", "--detach", action="store_true")
     p_up.add_argument("--build", action="store_true")
+    p_up.add_argument("--no-build", action="store_true")
     p_up.add_argument("--force-recreate", action="store_true")
     p_up.add_argument("--no-recreate", action="store_true")
     p_up.add_argument("--remove-orphans", action="store_true")
@@ -230,22 +371,16 @@ def handle_compose(args: Sequence[str], state: StateStore, backend: ChrootDistro
         targets = ns.services or list(services.keys())
         for sname in targets:
             svc = services.get(sname) or {}
-            b = svc.get("build")
-            if not b:
+            if not svc.get("build"):
                 continue
             tag = svc.get("image") or f"{project}-{sname}:latest"
-            ctx = b if isinstance(b, str) else b.get("context", ".")
-            ctx_path = str((project_dir / ctx).resolve())
-            b_args = ["-t", tag]
-            if isinstance(b, dict) and b.get("dockerfile"):
-                b_args.extend(["-f", str((Path(ctx_path) / b["dockerfile"]).resolve())])
-            if isinstance(b, dict) and b.get("target"):
-                b_args.extend(["--target", b["target"]])
-            if ns.no_cache:
-                b_args.append("--no-cache")
-            for ba in ns.build_arg:
-                b_args.extend(["--build-arg", ba])
-            b_args.append(ctx_path)
+            b_args = _build_args_from_service(
+                project_dir,
+                svc,
+                tag,
+                no_cache=ns.no_cache,
+                extra_build_args=ns.build_arg,
+            )
             rc = handle_build(b_args, state, backend)
             if rc != 0:
                 return rc
@@ -283,14 +418,18 @@ def handle_compose(args: Sequence[str], state: StateStore, backend: ChrootDistro
         default_net = f"{project}_default"
         state.create_network(default_net)
 
+        declared_volumes = doc.get("volumes", {}) or {}
         svc_containers: dict[str, str] = {}
         for sname in ordered:
             svc = services.get(sname) or {}
             cname = _service_container_name(project, sname, svc)
             svc_containers[sname] = cname
             img = svc.get("image") or f"{project}-{sname}:latest"
-            if svc.get("build") and (ns.build or not state.get_images().get(img)):
-                handle_build(["-t", img, str((project_dir / (svc["build"] if isinstance(svc["build"], str) else svc["build"].get("context", "."))).resolve())], state, backend)
+            if svc.get("build") and not ns.no_build and (ns.build or not state.get_images().get(img)):
+                b_args = _build_args_from_service(project_dir, svc, img)
+                b_rc = handle_build(b_args, state, backend)
+                if b_rc != 0:
+                    return b_rc
 
             if ns.force_recreate and state.get_container(cname):
                 handle_rm(["-f", cname], state, backend)
@@ -302,11 +441,7 @@ def handle_compose(args: Sequence[str], state: StateStore, backend: ChrootDistro
             for p in svc.get("ports", []) or []:
                 run_args.extend(["-p", str(p)])
             for v in svc.get("volumes", []) or []:
-                v_str = str(v)
-                src_v, _, rest_v = v_str.partition(":")
-                if src_v in doc.get("volumes", {}):
-                    v_str = f"{project}_{src_v}:{rest_v}"
-                run_args.extend(["-v", v_str])
+                run_args.extend(_format_volume_flag(v, project, project_dir, declared_volumes))
             for e in _normalize_env(svc.get("environment")):
                 run_args.extend(["-e", e])
             for ef in ([svc["env_file"]] if isinstance(svc.get("env_file"), str) else (svc.get("env_file") or [])):
@@ -317,6 +452,16 @@ def handle_compose(args: Sequence[str], state: StateStore, backend: ChrootDistro
                 run_args.extend(["-u", str(svc["user"])])
             if svc.get("restart"):
                 run_args.extend(["--restart", str(svc["restart"])])
+            if svc.get("read_only"):
+                run_args.append("--read-only")
+            for opt in svc.get("security_opt", []) or []:
+                run_args.extend(["--security-opt", str(opt)])
+            for tfs in svc.get("tmpfs", []) or []:
+                run_args.extend(["--tmpfs", str(tfs)])
+            if svc.get("shm_size"):
+                run_args.extend(["--shm-size", str(svc["shm_size"])])
+            if svc.get("pids_limit"):
+                run_args.extend(["--pids-limit", str(svc["pids_limit"])])
             if svc.get("entrypoint"):
                 ep = _normalize_command(svc["entrypoint"])
                 if ep:

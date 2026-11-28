@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..backend import ChrootDistroBackend
-from ..compat import default_guest_env_flags, resolve_exec_command_for_container
+from ..compat import default_guest_env_flags, refresh_holder_mtime, resolve_exec_command_for_container
 from ..port_forward import is_host_port_in_use, start_port_forwarders, stop_port_forwarders
 from ..security import (
     SecurityError,
@@ -42,8 +42,12 @@ def _parse_port(spec: str) -> dict[str, Any]:
         port = int(parts[0])
         return {"HostIp": "0.0.0.0", "HostPort": port, "ContainerPort": port, "Protocol": proto}
     if len(parts) == 2:
-        return {"HostIp": "0.0.0.0", "HostPort": int(parts[0]), "ContainerPort": int(parts[1]), "Protocol": proto}
-    return {"HostIp": parts[0] or "0.0.0.0", "HostPort": int(parts[1]), "ContainerPort": int(parts[2]), "Protocol": proto}
+        cport = int(parts[1])
+        hport = int(parts[0]) if parts[0] else cport
+        return {"HostIp": "0.0.0.0", "HostPort": hport, "ContainerPort": cport, "Protocol": proto}
+    cport = int(parts[2])
+    hport = int(parts[1]) if parts[1] else cport
+    return {"HostIp": parts[0] or "0.0.0.0", "HostPort": hport, "ContainerPort": cport, "Protocol": proto}
 
 
 def _parse_volume_spec(spec: str, state: StateStore, *, dry_run: bool = False) -> tuple[str, dict[str, Any]]:
@@ -131,6 +135,9 @@ def _add_run_create_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cidfile", default=None)
     p.add_argument("-m", "--memory", default=None)
     p.add_argument("--cpus", default=None)
+    p.add_argument("--tmpfs", action="append", default=[])
+    p.add_argument("--shm-size", default=None)
+    p.add_argument("--pids-limit", default=None)
     p.add_argument("--shared-home", action="store_true")
     p.add_argument("--shared-tmp", action="store_true")
     p.add_argument("--shared-display", action="store_true")
@@ -221,6 +228,11 @@ def _create_container(ns: argparse.Namespace, state: StateStore, backend: Chroot
     has_host_sharing = bool(binds or ns.shared_home or ns.shared_tmp or ns.shared_display)
     effective_isolated = ns.isolated or (not has_host_sharing and not ns.privileged)
 
+    no_new_privs = ns.no_new_privs or any(
+        opt.strip().lower() in ("no-new-privileges", "no-new-privileges:true", "no-new-privileges=true")
+        for opt in ns.security_opt
+    )
+
     meta: dict[str, Any] = {
         "Id": cid,
         "Name": name,
@@ -254,7 +266,7 @@ def _create_container(ns: argparse.Namespace, state: StateStore, backend: Chroot
             "AutoRemove": ns.rm,
             "Privileged": ns.privileged,
             "Isolated": effective_isolated,
-            "NoNewPrivs": ns.no_new_privs,
+            "NoNewPrivs": no_new_privs,
             "ReadonlyRootfs": ns.read_only,
             "ExtraHosts": ns.add_host,
             "SharedHome": ns.shared_home,
@@ -262,6 +274,9 @@ def _create_container(ns: argparse.Namespace, state: StateStore, backend: Chroot
             "SharedDisplay": ns.shared_display,
             "Memory": ns.memory,
             "Cpus": ns.cpus,
+            "Tmpfs": list(ns.tmpfs),
+            "ShmSize": ns.shm_size,
+            "PidsLimit": ns.pids_limit,
         },
         "Mounts": mounts,
     }
@@ -323,6 +338,9 @@ def _start_container(
     interactive: bool = False,
 ) -> int:
     name = meta["Name"]
+    for m in meta.get("Mounts", []):
+        if m.get("Type") == "volume" and m.get("Name"):
+            state.get_volume(m["Name"])
     port_bindings = meta.get("HostConfig", {}).get("PortBindings", [])
     for pb in port_bindings:
         conflict = state.check_port_conflict(pb["HostPort"], exclude_container=name)
@@ -336,11 +354,6 @@ def _start_container(
 
     if interactive and not cmd_args and not has_ep:
         subcmd = ["login", *flags, name]
-    elif cmd_args and not has_ep:
-        if detach:
-            subcmd = ["run", "-d", *flags, name, "--", *cmd_args]
-        else:
-            subcmd = ["login", *flags, name, "--", *cmd_args]
     else:
         subcmd = ["run"]
         if detach:
@@ -569,6 +582,9 @@ def handle_exec(args: Sequence[str], state: StateStore, backend: ChrootDistroBac
         elif not hc.get("Privileged"):
             env_overrides["CD_USE_NS"] = "1"
 
+    if not backend.dry_run:
+        refresh_holder_mtime(name)
+
     subcmd = ["login", *flags, name]
     if cmd_args:
         subcmd.append("--")
@@ -595,6 +611,8 @@ def handle_attach(args: Sequence[str], state: StateStore, backend: ChrootDistroB
     ns = parser.parse_args(list(args))
     meta = state.get_container(ns.container)
     name = meta["Name"] if meta else ns.container
+    if not backend.dry_run:
+        refresh_holder_mtime(name)
     flags = ["--isolated"] if meta and meta.get("HostConfig", {}).get("Isolated") else []
     env_overrides = {"CD_USE_NS": "1"} if meta and not meta.get("HostConfig", {}).get("Isolated") and not meta.get("HostConfig", {}).get("Privileged") else {}
     return backend.run(["login", *flags, name], env_overrides=env_overrides).returncode

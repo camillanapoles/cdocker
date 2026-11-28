@@ -125,6 +125,106 @@ volumes:
             with self.subTest(sub=sub):
                 self.assertEqual(main(sub), 0)
 
+    def test_compose_deep_merge_build_args_and_no_build(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from cdocker.backend import ChrootDistroBackend
+        from cdocker.commands.compose import handle_compose
+        from cdocker.commands.container import handle_run
+        from cdocker.state import StateStore
+
+        base = Path(self._td.name) / "compose.yaml"
+        over = Path(self._td.name) / "compose.cdocker.yaml"
+        base.write_text(
+            """
+services:
+  app:
+    build:
+      context: .
+      args:
+        A: "1"
+        B: "2"
+    image: repo/app:base
+    ports:
+      - "127.0.0.1:3080:3080"
+    environment:
+      BASE_ONLY: "yes"
+      EMPTY_VAL: ${UNSET_VAR:-}
+      OVERRIDE_ME: "old"
+    volumes:
+      - dsh-home:/home/node/.dsh
+      - dsh-ws:/workspace
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    shm_size: "1gb"
+    pids_limit: 512
+volumes:
+  dsh-home:
+  dsh-ws:
+""",
+            encoding="utf-8",
+        )
+        over.write_text(
+            """
+services:
+  app:
+    build:
+      dockerfile: Dockerfile.cdocker
+      target: runtime-slim
+      args:
+        B: "20"
+        C: "3"
+    image: localhost/app:cdocker
+    environment:
+      OVERRIDE_ME: "new"
+      DSH_WEB_RELAY_DISABLED: "1"
+""",
+            encoding="utf-8",
+        )
+        state = StateStore(Path(self._td.name))
+        backend = ChrootDistroBackend(dry_run=True)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = handle_compose(["-f", str(base), "-f", str(over), "config"], state, backend)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(buf.getvalue())
+        svc = cfg["services"]["app"]
+        self.assertEqual(svc["image"], "localhost/app:cdocker")
+        self.assertEqual(svc["environment"]["BASE_ONLY"], "yes")
+        self.assertEqual(svc["environment"]["EMPTY_VAL"], "")
+        self.assertEqual(svc["environment"]["OVERRIDE_ME"], "new")
+        self.assertEqual(svc["environment"]["DSH_WEB_RELAY_DISABLED"], "1")
+        self.assertEqual(svc["build"]["dockerfile"], "Dockerfile.cdocker")
+        self.assertEqual(svc["build"]["target"], "runtime-slim")
+        self.assertEqual(svc["build"]["args"], {"A": "1", "B": "20", "C": "3"})
+        self.assertEqual(len(svc["volumes"]), 2)
+
+        rc = handle_compose(["-f", str(base), "-f", str(over), "build"], state, backend)
+        self.assertEqual(rc, 0)
+        build_cmds = [c for c in backend.recorded_commands if len(c) > 1 and c[1] == "build"]
+        self.assertEqual(len(build_cmds), 1)
+        self.assertIn("--target", build_cmds[0])
+        self.assertIn("runtime-slim", build_cmds[0])
+        self.assertIn("B=20", build_cmds[0])
+
+        backend.recorded_commands.clear()
+        rc = handle_compose(["-f", str(base), "-f", str(over), "up", "-d", "--no-build"], state, backend)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(len(c) > 1 and c[1] == "build" for c in backend.recorded_commands))
+
+        # Non-detached run with trailing args must use `chroot-distro run` so ENTRYPOINT is preserved
+        backend.recorded_commands.clear()
+        rc = handle_run(["--rm", "--name", "ep-test", "localhost/app:cdocker", "--version"], state, backend)
+        self.assertEqual(rc, 0)
+        run_cmds = [c for c in backend.recorded_commands if len(c) > 1 and c[1] == "run"]
+        self.assertEqual(len(run_cmds), 1)
+        self.assertIn("--version", run_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()

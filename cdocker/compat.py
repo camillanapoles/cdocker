@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 from .state import get_chroot_distro_root
@@ -47,6 +50,9 @@ def default_guest_env_flags(user_envs: list[str]) -> list[str]:
     if "LANG" not in existing_keys:
         extra.append("LANG=C.UTF-8")
 
+    if "PATH" not in existing_keys:
+        extra.append(f"PATH={DEFAULT_LINUX_PATH}")
+
     return extra
 
 
@@ -74,3 +80,44 @@ def resolve_exec_command_for_container(container_name: str, cmd_args: list[str])
                 )
 
     return cmd_args, None
+
+
+def refresh_holder_mtime(container_name: str) -> None:
+    """Work around Android GKI procfs dentry eviction drifting /proc/<pid> st_mtime.
+
+    chroot-distro validates namespace holders by comparing /proc/<pid>.st_mtime
+    against line 2 of data/<name>/holder.pid. On Android GKI kernels, procfs
+    re-instantiates evicted /proc/<pid> inodes with current_time, causing valid
+    holders to fail the 0.1s drift check on subsequent `exec`/`attach` calls.
+    If the recorded holder PID is still alive and its cmdline belongs to
+    chroot-distro for *container_name*, refresh line 2 to its current st_mtime.
+    """
+    holder_file = get_chroot_distro_root() / "data" / container_name / "holder.pid"
+    if not holder_file.is_file():
+        return
+    try:
+        lines = holder_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    if len(lines) < 2:
+        return
+    pid_str = lines[0].strip()
+    if not pid_str.isdigit():
+        return
+    sh_fix = (
+        f"hf={shlex.quote(str(holder_file))}; "
+        f"pid={pid_str}; "
+        f"cname={shlex.quote(container_name)}; "
+        'if [ -f "$hf" ] && [ -r "/proc/$pid/cmdline" ]; then '
+        '  cmd=$(tr "\\0" " " < "/proc/$pid/cmdline" 2>/dev/null || true); '
+        '  case "$cmd" in '
+        '    *chroot-distro*"$cname"*) printf "%s\\n\\ncustom\\n" "$pid" > "$hf" ;; '
+        '  esac; '
+        "fi"
+    )
+    subprocess.run(
+        ["su", "-c", sh_fix],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )

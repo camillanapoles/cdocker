@@ -56,7 +56,12 @@ def handle_ps(args: Sequence[str], state: StateStore, backend: ChrootDistroBacke
 
     ps_data = backend.ps_json()
     active_names = {s.get("container") for s in ps_data.get("sessions", []) if s.get("container")}
-    installed = {c.get("name"): c for c in backend.list_containers_json() if c.get("name")}
+    if ns.size:
+        installed = {c.get("name"): c for c in backend.list_containers_json() if c.get("name")}
+    else:
+        res_q = backend.run(["list", "-q"], capture=True)
+        q_names = [ln.strip() for ln in res_q.stdout.splitlines() if ln.strip()] if res_q.returncode == 0 else []
+        installed = {n: {"name": n} for n in q_names}
     cd_containers = {c["Name"]: c for c in state.list_containers()}
 
     all_names = sorted(set(installed.keys()) | set(cd_containers.keys()))

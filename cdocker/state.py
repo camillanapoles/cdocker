@@ -199,10 +199,26 @@ class StateStore:
         return ref
 
     # --- Volumes ---
+    def _ensure_volume_perms(self, vol_dir: Path, data_dir: Path) -> None:
+        # Allow non-root container UIDs (e.g. node UID 1000) to access named volumes
+        # under Termux's private $PREFIX (which defaults to umask 0077).
+        for parent in (self.root, self.volumes_dir, vol_dir):
+            try:
+                if (os.stat(parent).st_mode & 0o777) == 0o700:
+                    os.chmod(parent, 0o755)
+            except OSError:
+                pass
+        try:
+            if (os.stat(data_dir).st_mode & 0o777) == 0o700:
+                os.chmod(data_dir, 0o777)
+        except OSError:
+            pass
+
     def create_volume(self, name: str, driver: str = "local", labels: dict[str, str] | None = None) -> dict[str, Any]:
         vol_dir = self.volumes_dir / name
         data_dir = vol_dir / "_data"
         data_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_volume_perms(vol_dir, data_dir)
         meta_path = vol_dir / "metadata.json"
         if meta_path.exists():
             return self._read_json(meta_path, {})
@@ -219,8 +235,14 @@ class StateStore:
         return meta
 
     def get_volume(self, name: str) -> dict[str, Any] | None:
-        meta_path = self.volumes_dir / name / "metadata.json"
-        return self._read_json(meta_path, None) if meta_path.exists() else None
+        vol_dir = self.volumes_dir / name
+        meta_path = vol_dir / "metadata.json"
+        if not meta_path.exists():
+            return None
+        data_dir = vol_dir / "_data"
+        if data_dir.exists():
+            self._ensure_volume_perms(vol_dir, data_dir)
+        return self._read_json(meta_path, None)
 
     def list_volumes(self) -> list[dict[str, Any]]:
         vols = []

@@ -47,6 +47,16 @@ volumes:
             out = interpolate_env("image: app:${TAG}\nport: ${PORT}:${UNSET:-80}", loaded)
             self.assertEqual(out, "image: app:1.2.3\nport: 9090:80")
 
+    def test_empty_leaf_value_is_none_not_dict(self) -> None:
+        raw = interpolate_env(
+            "services:\n  app:\n    environment:\n      EMPTY_VAR: ${EMPTY_VAR:-}\n      SET_VAR: ok\nvolumes:\n  data:\n",
+            {},
+        )
+        doc = parse_yaml(raw)
+        self.assertIsNone(doc["services"]["app"]["environment"]["EMPTY_VAR"])
+        self.assertEqual(doc["services"]["app"]["environment"]["SET_VAR"], "ok")
+        self.assertIn("data", doc["volumes"])
+
 
 if __name__ == "__main__":
     unittest.main()
